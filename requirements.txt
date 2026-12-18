@@ -1,0 +1,11 @@
+# Core (subscription brain + Mac control + voice). Install on your Mac:
+#   python3 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt
+claude-agent-sdk>=0.2.200
+pyobjc-framework-ApplicationServices
+pyobjc-framework-Quartz
+pyobjc-framework-Cocoa
+pynput
+sounddevice
+numpy
+mlx-whisper ; platform_machine == "arm64"
+faster-whisper ; platform_machine != "arm64"
