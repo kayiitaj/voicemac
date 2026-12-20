@@ -6,6 +6,9 @@
 """
 from __future__ import annotations
 
+import atexit
+import os
+import queue
 import subprocess
 import threading
 import time
@@ -112,6 +115,17 @@ class Hotkeys:
 
 
 class PushToTalk:
+    """Mic start and stop run on their own daemon thread, never in the key listener's callbacks.
+
+    CoreAudio has been seen to hang while stopping a stream. In a key callback that froze the
+    listener (no more keys, no Esc-Esc) with the mic left open, and PortAudio's exit cleanup then
+    hung on the same stream. So the callbacks only queue work, a stop that doesn't finish in time
+    is reported, and a recording can't outlive MAX_SECONDS.
+    """
+
+    MAX_SECONDS = 60
+    STOP_TIMEOUT_S = 3
+
     def __init__(self, transcriber: Transcriber, on_text: Callable[[str], None],
                  on_status: Callable[[str, str], None] | None = None) -> None:
         import sounddevice as sd
@@ -120,25 +134,72 @@ class PushToTalk:
         self.transcriber, self.on_text = transcriber, on_text
         self.frames: list = []
         self.stream = None
-        self.lock = threading.Lock()
+        self.timer: threading.Timer | None = None
+        self.stuck = False
+        self.jobs: queue.Queue = queue.Queue()
+        threading.Thread(target=self._worker, name="voicemac-mic", daemon=True).start()
+
+    def _worker(self) -> None:
+        while True:
+            job, done = self.jobs.get()
+            try:
+                job()
+            except Exception as e:
+                self.status("status", f"Microphone error: {e}")
+            finally:
+                done.set()
+
+    def _submit(self, job: Callable[[], None]) -> threading.Event:
+        done = threading.Event()
+        self.jobs.put((job, done))
+        return done
 
     def begin(self) -> None:
-        with self.lock:
-            self.frames = []
-            self.stream = self.sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32",
-                                              callback=lambda data, *_: self.frames.append(data.copy()))
-            self.stream.start()
-        self.status("status", "Listening… let go to send")
+        if self.stuck:
+            self.status("status", "The microphone is stuck. Press Ctrl+C and start voicemac again.")
+            return
+        self._submit(self._open)
 
     def end(self) -> None:
+        if self.stuck:
+            return
+        done = self._submit(self._close)
+        threading.Thread(target=self._watch, args=(done,), daemon=True).start()
+
+    def _watch(self, done: threading.Event) -> None:
+        if done.wait(self.STOP_TIMEOUT_S) or self.stuck:
+            return
+        self.stuck = True
+        # sounddevice's exit handler (registered earlier, so it runs after this one) would hang
+        # on the stuck stream: leave before it gets the chance.
+        atexit.register(os._exit, 0)
+        self.status("status", "The microphone got stuck. Press Ctrl+C and start voicemac again.")
+
+    def _open(self) -> None:
+        self.frames = []
+        self.stream = self.sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32",
+                                          callback=lambda data, *_: self.frames.append(data.copy()))
+        self.stream.start()
+        self.timer = threading.Timer(self.MAX_SECONDS, self._too_long)
+        self.timer.daemon = True
+        self.timer.start()
+        self.status("status", "Listening… let go to send")
+
+    def _too_long(self) -> None:
+        self.status("status", f"Stopped listening after {self.MAX_SECONDS} seconds")
+        self.end()
+
+    def _close(self) -> None:
         import numpy as np
-        with self.lock:
-            if self.stream is None:
-                return
-            self.stream.stop()
-            self.stream.close()
-            self.stream = None
-            frames = self.frames
+        if self.timer:
+            self.timer.cancel()
+            self.timer = None
+        if self.stream is None:
+            return
+        stream, self.stream = self.stream, None
+        stream.abort()  # drop, don't drain: we already have the frames
+        stream.close()
+        frames = self.frames
         if not frames:
             return
         audio = np.concatenate(frames)[:, 0]
